@@ -1,0 +1,175 @@
+import { NextResponse, type NextRequest } from "next/server.js";
+
+import { createError } from "../../errors.js";
+import { buildForwardHeaders } from "../../headers/index.js";
+import { parseSessionToken, resolveSessionCookieNames } from "../../session/cookie.js";
+import { parseSessionState } from "../../session/state.js";
+
+export {
+    buildForwardHeaders,
+    FORWARD_HEADERS,
+    type BuildForwardHeadersInput,
+} from "../../headers/index.js";
+
+export type NextCookieConfig = {
+    contextName?: string;
+    sessionName?: string;
+};
+
+export type NextAuthConfig = {
+    cookie?: NextCookieConfig;
+    headers?: RequestInit["headers"];
+    renewUrl: string;
+};
+
+export type NextRenewInput = {
+    request: NextRequest;
+    response: NextResponse;
+    unauthorizedUrl?: string;
+};
+
+export type NextRenewResult = {
+    attempted: boolean;
+    response: NextResponse;
+    status: number | null;
+};
+
+export type NextAuth = {
+    renew(input: NextRenewInput): Promise<NextRenewResult>;
+};
+
+type RenewHeadersInput = {
+    extra: Headers;
+    request: NextRequest;
+    sessionName: string;
+    token: string;
+};
+
+type CopyCookiesInput = {
+    source: Response;
+    target: NextResponse;
+};
+
+const RENEW_TIMEOUT = 5_000;
+
+const getSetCookies = (headers: Headers): string[] => {
+    const cookieHeaders = headers as Headers & {
+        getSetCookie?: () => string[];
+    };
+
+    if (typeof cookieHeaders.getSetCookie === "function") {
+        return cookieHeaders.getSetCookie();
+    }
+
+    const cookie = headers.get("set-cookie");
+    return cookie ? [cookie] : [];
+};
+
+const copyCookies = ({ source, target }: CopyCookiesInput): NextResponse => {
+    for (const value of getSetCookies(source.headers)) {
+        target.headers.append("set-cookie", value);
+    }
+
+    return target;
+};
+
+const getRenewHeaders = ({ extra, request, sessionName, token }: RenewHeadersInput): Headers => {
+    const headers = buildForwardHeaders({ headers: request.headers });
+
+    for (const [name, value] of extra) {
+        headers.set(name, value);
+    }
+
+    headers.set("cookie", `${sessionName}=${token}`);
+
+    return headers;
+};
+
+export const createNextAuth = ({ cookie, headers, renewUrl }: NextAuthConfig): NextAuth => {
+    const names = resolveSessionCookieNames(cookie);
+    let extra: Headers;
+
+    try {
+        extra = new Headers(headers);
+    } catch (error) {
+        throw createError({
+            cause: error,
+            code: "AUTH_CONFIG_INVALID",
+            message: "Next renewal headers are invalid.",
+        });
+    }
+
+    let url: URL;
+
+    try {
+        url = new URL(renewUrl);
+    } catch (error) {
+        throw createError({
+            cause: error,
+            code: "AUTH_CONFIG_INVALID",
+            message: "Next renewal URL is invalid.",
+        });
+    }
+
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw createError({
+            code: "AUTH_CONFIG_INVALID",
+            message: "Next renewal URL must use HTTP or HTTPS.",
+        });
+    }
+
+    return {
+        renew: async ({ request, response, unauthorizedUrl }) => {
+            const unauthorized = () =>
+                unauthorizedUrl
+                    ? NextResponse.redirect(new URL(unauthorizedUrl, request.url))
+                    : response;
+
+            const token = parseSessionToken(request.cookies.get(names.sessionName)?.value);
+
+            if (!token) {
+                return {
+                    attempted: false,
+                    response: unauthorized(),
+                    status: 401,
+                };
+            }
+
+            const state = parseSessionState(request.cookies.get(names.contextName)?.value);
+            const current = Date.now();
+
+            if (
+                state &&
+                state.expires_at.getTime() > current &&
+                state.renew_at.getTime() > current
+            ) {
+                return {
+                    attempted: false,
+                    response,
+                    status: null,
+                };
+            }
+
+            const renewal = await fetch(url.toString(), {
+                cache: "no-store",
+                headers: getRenewHeaders({
+                    extra,
+                    request,
+                    sessionName: names.sessionName,
+                    token,
+                }),
+                method: "POST",
+                redirect: "error",
+                signal: AbortSignal.timeout(RENEW_TIMEOUT),
+            });
+
+            const target = renewal.status === 401 ? unauthorized() : response;
+
+            return {
+                attempted: true,
+                response: copyCookies({ source: renewal, target }),
+                status: renewal.status,
+            };
+        },
+    };
+};

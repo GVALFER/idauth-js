@@ -1,0 +1,71 @@
+import { isAuthError, type DbAdapter } from "@gauts/idauth-js";
+import { createHonoAuth, type HonoAuthEnv } from "@gauts/idauth-js/hono";
+import { Hono } from "hono";
+
+type LoginAccount = {
+    id: string;
+    passwordHash: string;
+};
+
+type SimpleDeps = {
+    db: DbAdapter;
+    findAccount: (email: string) => Promise<LoginAccount | null>;
+    secret: string;
+};
+
+export const createApp = ({ db, findAccount, secret }: SimpleDeps) => {
+    const auth = createHonoAuth({ db, secret });
+    const app = new Hono<HonoAuthEnv>();
+
+    app.onError((error, c) => {
+        if (!isAuthError(error)) {
+            return c.json({ error: "Internal server error." }, 500);
+        }
+
+        const status = error.code === "DB_UNAVAILABLE" ? 503 : 401;
+        return c.json({ error: error.message }, status);
+    });
+
+    app.post("/auth/login", async (c) => {
+        const body = await c.req.json<{
+            email: string;
+            password: string;
+        }>();
+
+        const account = await findAccount(body.email);
+        const passwordValid = await auth.password.verify({
+            password: body.password,
+            storedHash: account?.passwordHash,
+        });
+
+        if (!account || !passwordValid) {
+            return c.json({ error: "Invalid credentials." }, 401);
+        }
+
+        await auth.createSession({
+            account_id: account.id,
+            context: c,
+        });
+
+        return c.json({ authenticated: true });
+    });
+
+    app.post("/auth/logout", async (c) => {
+        await auth.revokeSession(c);
+        return c.body(null, 204);
+    });
+
+    app.post("/auth/renew", async (c) => {
+        await auth.renewSession(c);
+        return c.body(null, 204);
+    });
+
+    app.get("/account", auth.requireSession, (c) => {
+        return c.json({
+            account: c.get("account"),
+            user: c.get("user"),
+        });
+    });
+
+    return app;
+};
